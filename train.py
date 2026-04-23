@@ -1,109 +1,146 @@
-import torch
-import pandas as pd
+"""Fine-tune MiniLM (~33M params) for English NLI on SNLI + MNLI.
+
+Designed to run on a single Google Colab T4/L4 GPU (~15 GB VRAM).
+After training, the model and tokenizer are saved to ./MODEL so that
+test.py (the grading-compatible script) can load them with:
+
+    AutoTokenizer.from_pretrained("./MODEL")
+    NLI.from_pretrained("./MODEL")
+"""
+
+import os
 import numpy as np
+import torch
 
-from torch.utils.data import Dataset, DataLoader
-
-from tokenizers import Tokenizer, processors
-from tokenizers.models import WordLevel
-from tokenizers.trainers import WordLevelTrainer
-from tokenizers.pre_tokenizers import Sequence, Whitespace, Punctuation
-
-from transformers import PreTrainedTokenizerFast, Trainer, TrainingArguments
-
-from datasets import load_dataset, Dataset
-
-from model import *
+from datasets import load_dataset, concatenate_datasets
+from transformers import (
+    AutoTokenizer,
+    Trainer,
+    TrainingArguments,
+    EarlyStoppingCallback,
+)
 
 import evaluate
 
+from model import NLI, collate_fn, tokenizes, DEFAULT_ENCODER
+
+
+OUTPUT_DIR = "./NLIMODEL"      # Trainer checkpoints (large, can be deleted)
+MODEL_DIR = "./MODEL"          # Final model + tokenizer to submit
+ENCODER_NAME = DEFAULT_ENCODER  # microsoft/MiniLM-L12-H384-uncased
+
+# ---------------------------------------------------------------------------
+# 1. Tokenizer: reuse the pretrained MiniLM tokenizer and persist it to MODEL/
+# ---------------------------------------------------------------------------
+hf_tokenizer = AutoTokenizer.from_pretrained(ENCODER_NAME)
+os.makedirs(MODEL_DIR, exist_ok=True)
+hf_tokenizer.save_pretrained(MODEL_DIR)
+
+
+# ---------------------------------------------------------------------------
+# 2. Datasets: SNLI + MNLI, drop -1 (no-consensus) labels
+# ---------------------------------------------------------------------------
+snli = load_dataset("stanfordnlp/snli")
 mnli = load_dataset("nyu-mll/multi_nli")
 
-df_train = mnli['train'].to_pandas()
-df_train = df_train.dropna()
+snli_train = snli["train"].filter(lambda x: x["label"] != -1)
+mnli_train = mnli["train"].filter(lambda x: x["label"] != -1)
 
-df_val = mnli['validation_matched'].to_pandas()
-df_val = df_val.dropna()
-
-Sentences = df_train["premise"].to_list()
-Sentences.extend(df_train["hypothesis"].to_list())
-
-tokenizer = Tokenizer(WordLevel(unk_token="[UNK]"))
-tokenizer.pre_tokenizer = Sequence([Whitespace(), Punctuation()])
-tokenizer.post_processor = processors.TemplateProcessing(
-    single="[CLS] $A [SEP]",
-    pair="[CLS] $A [SEP] $B:1 [SEP]:1",
-    special_tokens=[
-        ("[UNK]", 0),
-        ("[CLS]", 1),
-        ("[SEP]", 2),
-        ("[PAD]", 3),
-        ("[MASK]", 4)
-    ],
+# Both datasets already share the columns: premise, hypothesis, label
+# with the same label scheme: 0=entailment, 1=neutral, 2=contradiction.
+keep_cols = ["premise", "hypothesis", "label"]
+snli_train = snli_train.remove_columns(
+    [c for c in snli_train.column_names if c not in keep_cols]
+)
+mnli_train = mnli_train.remove_columns(
+    [c for c in mnli_train.column_names if c not in keep_cols]
 )
 
-trainer = WordLevelTrainer(
-    special_tokens=["[UNK]", "[CLS]", "[SEP]", "[PAD]", "[MASK]"],
-    min_frequency=2
-)
+train_raw = concatenate_datasets([snli_train, mnli_train]).shuffle(seed=42)
 
-tokenizer.train_from_iterator(Sentences, trainer=trainer, length=len(Sentences))
-
-hf_tokenizer = PreTrainedTokenizerFast(
-    tokenizer_object=tokenizer,
-    unk_token="[UNK]",
-    pad_token="[PAD]",
-    cls_token="[CLS]",
-    sep_token="[SEP]",
-    mask_token="[MASK]"
+val_raw = mnli["validation_matched"].filter(lambda x: x["label"] != -1)
+val_raw = val_raw.remove_columns(
+    [c for c in val_raw.column_names if c not in keep_cols]
 )
 
 
-hf_tokenizer.save_pretrained("./MODEL")
+# ---------------------------------------------------------------------------
+# 3. Encode using the same `tokenizes` helper that test.py will call.
+# ---------------------------------------------------------------------------
+def encode(example):
+    text = f"{example['premise']} [CLS] {example['hypothesis']}"
+    enc = tokenizes(text, hf_tokenizer)
+    return {"input_ids": enc["input_ids"], "labels": example["label"]}
 
-def collate_fn(batch):
-    input_ids = torch.tensor([x["input_ids"] for x in batch])
-    lengths = torch.tensor([len(x["input_ids"]) for x in batch])
-    labels = torch.tensor([x["labels"] for x in batch])
-    return {"input_ids": input_ids, "lengths":lengths, "labels": labels}
 
-def tokenizes(examples):
-    return hf_tokenizer(examples, truncation=True, max_length=128, padding="max_length")
-    
-def compute_metrics(results):
-	pred, targ = results
-	pred = np.argmax(pred, axis=-1)
-	res = {}
-	metric = evaluate.load("accuracy")
-	res["accuracy"] = metric.compute(predictions=pred, references=targ)["accuracy"]
-	metric = evaluate.load("precision")
-	res["precision"] = metric.compute(predictions=pred, references=targ, average="macro", zero_division=0)["precision"]
-	metric = evaluate.load("recall")
-	res["recall"] = metric.compute(predictions=pred, references=targ, average="macro", zero_division=0)["recall"]
-	metric = evaluate.load("f1")
-	res["f1"] = metric.compute(predictions=pred, references=targ, average="macro")["f1"]
-	return res
-	
-tokenized_train = (df_train["premise"] + " [CLS] " + df_train["hypothesis"]).apply(tokenizes)
-train_set = Dataset.from_dict({"input_ids":[t["input_ids"] for t in tokenized_train], "labels":df_train["label"]})
-tokenized_val = (df_val["premise"] + " [CLS] " + df_val["hypothesis"]).apply(tokenizes)
-val_set = Dataset.from_dict({"input_ids":[t["input_ids"] for t in tokenized_val], "labels":df_val["label"]})
+train_set = train_raw.map(
+    encode, remove_columns=train_raw.column_names, num_proc=2
+)
+val_set = val_raw.map(
+    encode, remove_columns=val_raw.column_names, num_proc=2
+)
 
-model = NLI(NLIConfig(vocab_size=len(hf_tokenizer.get_vocab())))
+
+# ---------------------------------------------------------------------------
+# 4. Model: MiniLM encoder + classification head over the [CLS] token
+# ---------------------------------------------------------------------------
+model = NLI.from_encoder(encoder_name=ENCODER_NAME, nclass=3)
 
 allparams = sum(p.numel() for p in model.parameters())
 trainparams = sum(p.numel() for p in model.parameters() if p.requires_grad)
-print("All Param:", allparams, "Train Params:", trainparams)
-args = TrainingArguments(output_dir="./NLIMODEL",
-                         load_best_model_at_end= True,
-                         dataloader_pin_memory=True,
-                         per_device_train_batch_size=32,
-                         learning_rate=0.001,
-                         weight_decay=0.01,
-                         num_train_epochs=30,
-                         eval_strategy="epoch",
-                         save_strategy="epoch"
-                         )
+print(f"All Param: {allparams:,} | Train Param: {trainparams:,}")
+assert allparams <= 40_000_000, "Model exceeds the 40M parameter budget!"
+
+
+# ---------------------------------------------------------------------------
+# 5. Metrics
+# ---------------------------------------------------------------------------
+acc_metric = evaluate.load("accuracy")
+prec_metric = evaluate.load("precision")
+rec_metric = evaluate.load("recall")
+f1_metric = evaluate.load("f1")
+
+
+def compute_metrics(results):
+    pred, targ = results
+    pred = np.argmax(pred, axis=-1)
+    return {
+        "accuracy": acc_metric.compute(predictions=pred, references=targ)["accuracy"],
+        "precision": prec_metric.compute(
+            predictions=pred, references=targ, average="macro", zero_division=0
+        )["precision"],
+        "recall": rec_metric.compute(
+            predictions=pred, references=targ, average="macro", zero_division=0
+        )["recall"],
+        "f1": f1_metric.compute(
+            predictions=pred, references=targ, average="macro"
+        )["f1"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Trainer: tuned for a single Colab T4 (~15 GB VRAM)
+# ---------------------------------------------------------------------------
+args = TrainingArguments(
+    output_dir=OUTPUT_DIR,
+    num_train_epochs=6,
+    per_device_train_batch_size=32,
+    per_device_eval_batch_size=128,
+    learning_rate=2e-5,
+    weight_decay=0.01,
+    warmup_ratio=0.06,
+    gradient_accumulation_steps=2,  # effective train batch size = 64
+    fp16=torch.cuda.is_available(),
+    eval_strategy="epoch",
+    save_strategy="epoch",
+    save_total_limit=1,
+    load_best_model_at_end=True,
+    metric_for_best_model="eval_accuracy",
+    greater_is_better=True,
+    logging_steps=200,
+    dataloader_pin_memory=True,
+    report_to="none",
+)
 
 trainer = Trainer(
     model=model,
@@ -112,7 +149,11 @@ trainer = Trainer(
     eval_dataset=val_set,
     data_collator=collate_fn,
     compute_metrics=compute_metrics,
+    callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
 )
 
 trainer.train()
-model.save_pretrained("./MODEL")
+trainer.save_model(MODEL_DIR)  # saves config.json + model weights
+hf_tokenizer.save_pretrained(MODEL_DIR)  # re-save in case it was overwritten
+
+print("Saved model + tokenizer to", MODEL_DIR)
