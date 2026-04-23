@@ -22,7 +22,7 @@ from transformers import (
 
 import evaluate
 
-from model import NLI, collate_fn, tokenizes, DEFAULT_ENCODER
+from model import NLI, collate_fn, tokenizes, DEFAULT_ENCODER, MAX_LENGTH
 
 
 OUTPUT_DIR = "./NLIMODEL"      # Trainer checkpoints (large, can be deleted)
@@ -101,6 +101,9 @@ print(
     f"Train settings => batch={TRAIN_BATCH_SIZE}, eval_batch={EVAL_BATCH_SIZE}, "
     f"grad_accum={GRAD_ACCUM}, epochs={NUM_EPOCHS}"
 )
+print(f"Model name: {ENCODER_NAME}")
+print(f"Max length: {MAX_LENGTH}")
+print(f"Train samples: {len(train_set):,} | Val samples: {len(val_set):,}")
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +167,17 @@ trainer = Trainer(
     compute_metrics=compute_metrics,
     callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
 )
+
+print("==== Final TrainingArguments ====")
+print(f"learning_rate={args.learning_rate}")
+print(f"weight_decay={args.weight_decay}")
+print(f"warmup_ratio={args.warmup_ratio}")
+print(f"num_train_epochs={args.num_train_epochs}")
+print(f"per_device_train_batch_size={args.per_device_train_batch_size}")
+print(f"per_device_eval_batch_size={args.per_device_eval_batch_size}")
+print(f"gradient_accumulation_steps={args.gradient_accumulation_steps}")
+print(f"fp16={args.fp16}")
+print("================================")
 
 trainer.train()
 trainer.save_model(MODEL_DIR)  # saves config.json + model weights
