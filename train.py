@@ -29,6 +29,13 @@ OUTPUT_DIR = "./NLIMODEL"      # Trainer checkpoints (large, can be deleted)
 MODEL_DIR = "./MODEL"          # Final model + tokenizer to submit
 ENCODER_NAME = DEFAULT_ENCODER  # microsoft/MiniLM-L12-H384-uncased
 
+# Colab-friendly knobs (override by env vars without editing code):
+#   TRAIN_BATCH_SIZE=96 GRAD_ACCUM=1 EVAL_BATCH_SIZE=256 python train.py
+TRAIN_BATCH_SIZE = int(os.getenv("TRAIN_BATCH_SIZE", "96"))
+EVAL_BATCH_SIZE = int(os.getenv("EVAL_BATCH_SIZE", "256"))
+GRAD_ACCUM = int(os.getenv("GRAD_ACCUM", "1"))
+NUM_EPOCHS = int(os.getenv("NUM_EPOCHS", "6"))
+
 # ---------------------------------------------------------------------------
 # 1. Tokenizer: reuse the pretrained MiniLM tokenizer and persist it to MODEL/
 # ---------------------------------------------------------------------------
@@ -90,6 +97,10 @@ allparams = sum(p.numel() for p in model.parameters())
 trainparams = sum(p.numel() for p in model.parameters() if p.requires_grad)
 print(f"All Param: {allparams:,} | Train Param: {trainparams:,}")
 assert allparams <= 40_000_000, "Model exceeds the 40M parameter budget!"
+print(
+    f"Train settings => batch={TRAIN_BATCH_SIZE}, eval_batch={EVAL_BATCH_SIZE}, "
+    f"grad_accum={GRAD_ACCUM}, epochs={NUM_EPOCHS}"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -123,13 +134,13 @@ def compute_metrics(results):
 # ---------------------------------------------------------------------------
 args = TrainingArguments(
     output_dir=OUTPUT_DIR,
-    num_train_epochs=6,
-    per_device_train_batch_size=32,
-    per_device_eval_batch_size=128,
+    num_train_epochs=NUM_EPOCHS,
+    per_device_train_batch_size=TRAIN_BATCH_SIZE,
+    per_device_eval_batch_size=EVAL_BATCH_SIZE,
     learning_rate=2e-5,
     weight_decay=0.01,
     warmup_ratio=0.06,
-    gradient_accumulation_steps=2,  # effective train batch size = 64
+    gradient_accumulation_steps=GRAD_ACCUM,
     fp16=torch.cuda.is_available(),
     eval_strategy="epoch",
     save_strategy="epoch",
@@ -140,6 +151,7 @@ args = TrainingArguments(
     greater_is_better=True,
     logging_steps=200,
     dataloader_pin_memory=True,
+    dataloader_num_workers=2,
     report_to="none",
 )
 
