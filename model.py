@@ -117,7 +117,9 @@ class NLI(PreTrainedModel):
         Use this once at training time. After `save_pretrained("./MODEL")`,
         reload with `NLI.from_pretrained("./MODEL")` like test.py does.
         """
-        encoder = AutoModel.from_pretrained(encoder_name)
+        # transformers==4.57.3 blocks torch.load(.bin) with torch<2.6 due to CVE.
+        # Force safetensors so the code still works with torch==2.5.1.
+        encoder = AutoModel.from_pretrained(encoder_name, use_safetensors=True)
         cfg = NLIConfig(
             encoder_config=encoder.config.to_dict(),
             nclass=nclass,

@@ -133,6 +133,7 @@ args = TrainingArguments(
     fp16=torch.cuda.is_available(),
     eval_strategy="epoch",
     save_strategy="epoch",
+    save_safetensors=True,
     save_total_limit=1,
     load_best_model_at_end=True,
     metric_for_best_model="eval_accuracy",
